@@ -183,6 +183,7 @@
           <span>⬆⬇⬅➡ / WASD 移動</span>
           <span>📱 手機滑動或按方向鍵</span>
           <span>🪵 河裡要踩木頭</span>
+          <span>🐊 河裡有鱷魚，張嘴警告要快逃</span>
           <span>🚂 火車來要閃開</span>
         </div>
         <button class="play-btn" id="startBtn">▶ 開始過馬路</button>
@@ -230,6 +231,7 @@
       <span>🚗 躲開汽車和卡車</span>
       <span>🚂 紅燈閃爍時火車要來了</span>
       <span>🪵 乘木頭過河，別掉下水</span>
+      <span>🐊 鱷魚出現「!」警告就是要撲咬，跳開避招</span>
       <span>🌲 草地上的樹會擋路</span>
       <span>🪙 金幣 +30 分</span>
     </div>
@@ -330,6 +332,9 @@ const SFX = {
   start: () => [392, 523, 659].forEach((f, i) => tone(f, 0.12, 'triangle', 0.14, i * 0.07)),
   over:  () => [392, 330, 262, 196].forEach((f, i) => tone(f, 0.22, 'triangle', 0.16, i * 0.16)),
   click: () => tone(700, 0.06, 'sine', 0.1),
+  growl: () => { tone(95, 0.3, 'sawtooth', 0.12, 0, 52); tone(64, 0.3, 'triangle', 0.1, 0.02, 40); },
+  lunge: () => { noiseBurst(0.25, 0.16); tone(170, 0.22, 'sawtooth', 0.08, 0, 430); },
+  snap:  () => { noiseBurst(0.12, 0.3); tone(320, 0.09, 'square', 0.18, 0, 85); },
 };
 
 /* ================= 遊戲狀態 ================= */
@@ -366,6 +371,17 @@ function makeVehicle(rng, kind) {
   };
 }
 function makeLog(rng) { return { x: 0, w: 2.3 + rng() * 1.3, seed: rng() }; }
+/* 鱷魚：swim（游動）→ stalk（停住張嘴警告）→ lunge（撲咬，目標在撲出瞬間鎖定）→ swim 冷卻 */
+function makeCroc(rng, laneDir, diffMul) {
+  const dir = rng() < 0.72 ? laneDir : -laneDir;
+  return {
+    x: 0, w: 2.15 + rng() * 0.75, dir,
+    speed: Math.min((0.75 + rng() * 0.85) * (diffMul || 1), 2.1),
+    face: dir, state: 'swim', stateT: 0, coolT: 0, mouth: 0,
+    targetX: 0, lungeVx: 0, lungeDist: 0, travel: 0,
+    seed: rng(), yOff: (rng() - 0.5) * 12, bubbleT: rng() * 2,
+  };
+}
 
 function createLane(row, recordGen) {
   if (lanes.has(row)) return lanes.get(row);
@@ -394,7 +410,7 @@ function createLane(row, recordGen) {
 
   const dir = rng() < 0.5 ? -1 : 1;
   const lane = {
-    row, type, dir, speed: 0, vehicles: [], logs: [],
+    row, type, dir, speed: 0, vehicles: [], logs: [], crocs: [], crocTarget: 0, crocSpawnT: 2,
     obstacles: new Set(), coins: [], spawnIn: 1, warnPlayed: false, seed: row,
   };
 
@@ -428,6 +444,17 @@ function createLane(row, recordGen) {
       x += l.w + (row < 12 ? 1.1 + rng() * 1.4 : 1.7 + rng() * 2.2);
     }
     lane.spawnIn = 0.8 + rng();
+    // 鱷魚：前 12 列的河道先讓玩家學會踩木頭，之後才逐漸有鱷魚出沒
+    const crocChance = row < 12 ? 0 : clamp(0.38 + row / 220, 0, 0.72);
+    if (rng() < crocChance) lane.crocTarget = (row > 35 && rng() < 0.28) ? 2 : 1;
+    for (let i = 0; i < lane.crocTarget; i++) {
+      for (let attempt = 0; attempt < 14; attempt++) {
+        const c = makeCroc(rng, dir, 1 + Math.min(row / 220, 0.6));
+        c.x = -1 + rng() * (COLS + 2);
+        if (!lane.crocs.some(o => Math.abs(o.x - c.x) < 3.4)) { lane.crocs.push(c); break; }
+      }
+    }
+    lane.crocSpawnT = 1.5 + rng() * 2.5;
   }
   lanes.set(row, lane);
   return lane;
@@ -490,6 +517,92 @@ function findLog(lane, px, pad) {
   const half = 0.30 + (pad || 0);
   return lane.logs.find(l => px + half > l.x - l.w / 2 && px - half < l.x + l.w / 2) || null;
 }
+/* 鱷魚咬判定：只咬頭部前方區域，尾巴碰到不會被吃 */
+function crocBiteHit(lane, px) {
+  if (!lane || lane.type !== 'river') return false;
+  return lane.crocs.some(c => {
+    const biteX = c.x + c.face * c.w * 0.18;
+    return Math.abs(px - biteX) < c.w * 0.32 + 0.18;
+  });
+}
+function checkCrocEat(lane) {
+  if (state !== 'playing' || !player || player.dead || player.hopping) return false;
+  if (!lane || lane.type !== 'river' || Math.round(player.y) !== lane.row) return false;
+  if (crocBiteHit(lane, player.x)) { die('croc'); return true; }
+  return false;
+}
+function crocSplash(x, row, n, spread) {
+  for (let i = 0; i < n; i++) {
+    addParticle({
+      x: x + (Math.random() - 0.5) * (spread || 0.8), y: row,
+      vx: (Math.random() - 0.5) * 1.8, vy: -(0.5 + Math.random() * 1.8),
+      max: 0.4 + Math.random() * 0.25, size: 2.5 + Math.random() * 3,
+      color: Math.random() < 0.5 ? '#bfe9ff' : '#5ec2f2', grav: 5, shape: 'drop',
+    });
+  }
+}
+function updateCrocs(lane, dt) {
+  lane.crocs = lane.crocs.filter(c => c.x > -c.w / 2 - 5 && c.x < COLS + c.w / 2 + 5);
+  if (lane.crocTarget > 0 && lane.crocs.length < lane.crocTarget) {
+    lane.crocSpawnT -= dt;
+    if (lane.crocSpawnT <= 0) {
+      const c = makeCroc(Math.random, lane.dir, 1 + Math.min(lane.row / 220, 0.6));
+      const entryX = c.dir > 0 ? -c.w / 2 - 0.5 : COLS + c.w / 2 + 0.5;
+      const blocked = lane.crocs.some(o => Math.abs(o.x - entryX) < (o.w + c.w) / 2 + 1.2);
+      if (!blocked) { c.x = entryX; lane.crocs.push(c); lane.crocSpawnT = 2 + Math.random() * 3; }
+      else lane.crocSpawnT = 0.4;
+    }
+  }
+  for (const c of lane.crocs) {
+    if (c.coolT > 0) c.coolT -= dt;
+    c.bubbleT -= dt;
+    if (c.bubbleT <= 0) {
+      c.bubbleT = 0.5 + Math.random() * 1.4;
+      if (c.x > -1 && c.x < COLS + 1) {
+        addParticle({ x: c.x + c.face * c.w * 0.42, y: lane.row + c.yOff / TILE, vx: 0, vy: 0.12, max: 0.45, size: 3.5, color: 'rgba(255,255,255,0.75)', shape: 'ring' });
+      }
+    }
+    const playerHere = state === 'playing' && player && !player.dead && !player.hopping && Math.round(player.y) === lane.row;
+    if (c.state === 'swim') {
+      c.x += c.dir * c.speed * dt;
+      c.face = c.dir;
+      c.mouth += (0.08 - c.mouth) * Math.min(1, dt * 6);
+      if (playerHere && c.coolT <= 0 && Math.abs(player.x - c.x) < 2.7) {
+        c.state = 'stalk'; c.stateT = 0.42;
+        SFX.growl();
+        crocSplash(c.x + c.face * c.w * 0.4, lane.row, 7, 1.0);
+      }
+    } else if (c.state === 'stalk') {
+      if (!playerHere) {
+        c.state = 'swim'; c.coolT = Math.max(c.coolT, 0.6);
+      } else {
+        c.face = player.x >= c.x ? 1 : -1;
+        c.mouth = clamp(c.mouth + dt * 2.9, 0, 1);
+        c.stateT -= dt;
+        if (c.stateT <= 0) {
+          c.state = 'lunge';
+          c.targetX = player.x; // 撲出瞬間鎖定位置，之後不追蹤，跳開就能閃過
+          c.lungeDist = Math.abs(player.x - c.x);
+          c.lungeVx = (player.x >= c.x ? 1 : -1) * 5.6;
+          c.travel = 0; c.mouth = 1;
+          SFX.lunge();
+          crocSplash(c.x + c.face * c.w * 0.5, lane.row, 9, 1.2);
+        }
+      }
+    } else if (c.state === 'lunge') {
+      const step = c.lungeVx * dt;
+      c.x += step; c.travel += Math.abs(step);
+      c.face = c.lungeVx > 0 ? 1 : -1; c.mouth = 1;
+      const passed = c.lungeVx > 0 ? c.x >= c.targetX + 0.25 : c.x <= c.targetX - 0.25;
+      if (passed || c.travel > c.lungeDist + 0.9) {
+        c.state = 'swim'; c.coolT = 1.1; c.dir = c.face; c.mouth = 0.12;
+        SFX.snap();
+        crocSplash(c.x + c.face * c.w * 0.45, lane.row, 8, 1.0);
+      }
+    }
+    if (checkCrocEat(lane)) return;
+  }
+}
 function onLand() {
   const row = Math.round(player.y), col = Math.round(player.x);
   const lane = laneAt(row);
@@ -508,8 +621,12 @@ function onLand() {
   }
   if (lane.type === 'river') {
     const log = findLog(lane, player.x, 0.28);
-    if (!log) { die('drown'); return; }
+    if (!log) {
+      if (crocBiteHit(lane, player.x)) die('croc'); else die('drown');
+      return;
+    }
     player.x = clamp(player.x, log.x - log.w / 2 + 0.18, log.x + log.w / 2 - 0.18);
+    if (crocBiteHit(lane, player.x)) { die('croc'); return; }
   }
   // 進度與分數
   if (player.y > maxRow) {
@@ -542,8 +659,9 @@ function die(kind) {
   if (player.dead || state !== 'playing') return;
   player.dead = true; player.hopping = false; player.queued = null;
   state = 'dying'; deathT = 0; deathKind = kind;
-  deathCause = kind === 'car' ? '🚗 小雞被車撞到了！' : kind === 'train' ? '🚂 小雞被火車撞到了！' : kind === 'wash' ? '🌊 小雞被沖走了！' : '💦 小雞掉進水裡了！';
+  deathCause = kind === 'car' ? '🚗 小雞被車撞到了！' : kind === 'train' ? '🚂 小雞被火車撞到了！' : kind === 'croc' ? '🐊 小雞被鱷魚吃掉了！' : kind === 'wash' ? '🌊 小雞被沖走了！' : '💦 小雞掉進水裡了！';
   if (kind === 'drown' || kind === 'wash') { splash(player.x, player.y); SFX.splash(); }
+  else if (kind === 'croc') { splash(player.x, player.y); featherBurst(player.x, player.y); SFX.snap(); }
   else { featherBurst(player.x, player.y); SFX.hit(); }
 }
 function respawn() {
@@ -650,6 +768,7 @@ function updateLaneVehicles(lane, dt) {
       if (!blocked) { l.x = entryX; lane.logs.push(l); lane.spawnIn = (2.6 + Math.random() * 2.4) / lane.speed; }
       else lane.spawnIn = 0.3;
     }
+    updateCrocs(lane, dt);
   }
 }
 function updatePlayer(dt) {
@@ -680,6 +799,7 @@ function updatePlayer(dt) {
     if (!log) { die('drown'); return; }
     player.x += lane.dir * lane.speed * dt;
     if (player.x < -0.45 || player.x > COLS - 0.55) { die('wash'); return; }
+    if (checkCrocEat(lane)) return;
   }
 }
 function renderX(dt) {
@@ -849,6 +969,102 @@ function drawLog(l, syCenter, dir) {
   ctx.restore();
   void dir;
 }
+function drawCroc(c, lane, cy) {
+  const cx = c.x * TILE + TILE / 2;
+  const cyy = cy + c.yOff;
+  const L = c.w * TILE;
+  ctx.save();
+  ctx.translate(cx, cyy);
+  // 水面漣漪
+  ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.ellipse(0, 0, L / 2 + 7 + Math.sin(time * 3 + c.seed * 9) * 2, 22, 0, 0, 7); ctx.stroke();
+  ctx.beginPath(); ctx.ellipse(-L * 0.1, 0, L * 0.3, 27, 0, 0, 7); ctx.stroke();
+  ctx.scale(c.face, 1); // 以頭部方向為前方（局部 +x）
+  const wag = Math.sin(time * 7 + c.seed * 23) * (c.state === 'stalk' ? 0.22 : 0.11);
+  // 尾巴（左右擺動）
+  ctx.save(); ctx.translate(-L * 0.29, 0); ctx.rotate(wag);
+  ctx.fillStyle = '#2b6e33'; ctx.strokeStyle = '#18451f'; ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(14, -10); ctx.lineTo(-L * 0.16, -3.5); ctx.lineTo(-L * 0.20, 0); ctx.lineTo(-L * 0.16, 3.5); ctx.lineTo(14, 10);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#1d5224';
+  for (let tx = -L * 0.15; tx < 10; tx += 13) {
+    ctx.beginPath(); ctx.moveTo(tx, -3); ctx.lineTo(tx + 5, -9.5); ctx.lineTo(tx + 10, -3); ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+  // 四肢划水
+  const paddle = Math.sin(time * 8 + c.seed * 17);
+  ctx.fillStyle = '#256b32';
+  [[L * 0.20, -15, 0.5 + paddle * 0.25], [L * 0.20, 15, -0.5 - paddle * 0.25], [-L * 0.16, -14, -0.4 - paddle * 0.2], [-L * 0.16, 14, 0.4 + paddle * 0.2]].forEach(f => {
+    ctx.save(); ctx.translate(f[0], f[1]); ctx.rotate(f[2]);
+    ctx.beginPath(); ctx.ellipse(7, 0, 9, 4.5, 0, 0, 7); ctx.fill(); ctx.restore();
+  });
+  // 身體
+  const g = ctx.createLinearGradient(0, -18, 0, 18);
+  g.addColorStop(0, '#46a356'); g.addColorStop(0.5, '#357a3d'); g.addColorStop(1, '#256b32');
+  ctx.fillStyle = g; ctx.strokeStyle = '#18451f'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.ellipse(L * 0.05, 0, L * 0.40, 17.5, 0, 0, 7); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = 'rgba(255,255,255,0.13)';
+  ctx.beginPath(); ctx.ellipse(L * 0.05, -4, L * 0.33, 10, 0, 0, 7); ctx.fill();
+  // 背脊鱗片
+  ctx.fillStyle = '#1e5631';
+  for (let sx = -L * 0.22; sx < L * 0.27; sx += 17) { ctx.beginPath(); ctx.ellipse(sx, 0, 6, 4, 0, 0, 7); ctx.fill(); }
+  // 半潛入水中的感覺
+  ctx.fillStyle = 'rgba(63,183,236,0.15)';
+  ctx.beginPath(); ctx.ellipse(-L * 0.04, 0, L * 0.32, 16, 0, 0, 7); ctx.fill();
+  // 頭部與嘴巴
+  const hx = L * 0.30, mouth = clamp(c.mouth, 0, 1);
+  ctx.save(); ctx.translate(hx, mouth * 7); // 下顎
+  ctx.fillStyle = '#357a3d'; ctx.strokeStyle = '#18451f'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.ellipse(4, 0, L * 0.17, 10.5, 0, 0, 7); ctx.fill(); ctx.stroke();
+  ctx.restore();
+  if (mouth > 0.12) {
+    ctx.save(); ctx.globalAlpha = mouth;
+    ctx.fillStyle = '#7a1626';
+    ctx.beginPath(); ctx.ellipse(hx + 6, 0, L * 0.15, 3 + mouth * 6.5, 0, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+  ctx.fillStyle = '#ffffff'; // 下顎牙齒（朝上）
+  for (let tx = hx - 2; tx < hx + L * 0.13; tx += 10) {
+    ctx.beginPath(); ctx.moveTo(tx, mouth * 7 - 3); ctx.lineTo(tx + 5, mouth * 7 - 3 - (3 + mouth * 4)); ctx.lineTo(tx + 10, mouth * 7 - 3); ctx.closePath(); ctx.fill();
+  }
+  ctx.save(); ctx.translate(hx, -mouth * 6); // 上顎
+  ctx.fillStyle = '#43934f'; ctx.strokeStyle = '#18451f'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.ellipse(4, 0, L * 0.175, 11.5, 0, 0, 7); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#123812';
+  ctx.beginPath(); ctx.arc(L * 0.125, -4, 2, 0, 7); ctx.arc(L * 0.125, 4, 2, 0, 7); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = '#ffffff'; // 上顎牙齒（朝下）
+  for (let tx = hx - 2; tx < hx + L * 0.13; tx += 10) {
+    ctx.beginPath(); ctx.moveTo(tx, -mouth * 6 + 7); ctx.lineTo(tx + 5, -mouth * 6 + 7 + (3 + mouth * 4)); ctx.lineTo(tx + 10, -mouth * 6 + 7); ctx.closePath(); ctx.fill();
+  }
+  // 眼睛（頭後兩側隆起的眼睛）
+  const angry = c.state === 'stalk' || c.state === 'lunge';
+  [-1, 1].forEach(s => {
+    const ex = hx - 13, ey = s * 11;
+    ctx.fillStyle = '#2b6e33'; ctx.strokeStyle = '#18451f'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(ex, ey, 7, 0, 7); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#ffd94d';
+    ctx.beginPath(); ctx.arc(ex, ey, 4.6, 0, 7); ctx.fill();
+    ctx.fillStyle = '#14260f';
+    ctx.beginPath(); ctx.arc(ex + 1.6, ey, 2.2, 0, 7); ctx.fill();
+    if (angry) {
+      ctx.strokeStyle = '#123812'; ctx.lineWidth = 2.6; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(ex - 5, ey - s * 6); ctx.lineTo(ex + 6, ey - s * 0.5); ctx.stroke();
+    }
+  });
+  ctx.restore();
+  // 警告驚嘆號
+  if (c.state === 'stalk') {
+    const ix = cx + c.face * L * 0.42, iy = cyy - 40 + Math.sin(time * 20) * 3;
+    ctx.save(); ctx.translate(ix, iy);
+    ctx.fillStyle = '#ff7043'; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(0, 0, 11, 0, 7); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#ffffff'; ctx.font = '900 16px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('!', 0, 1);
+    ctx.restore();
+  }
+}
 function drawVehicle(v, lane, syCenter) {
   const cx = v.x * TILE + TILE / 2;
   ctx.save(); ctx.translate(cx, syCenter);
@@ -964,8 +1180,10 @@ function drawChicken() {
   if (player.bumpT > 0) { px += player.bumpDx * 0.07 * Math.sin(player.bumpT * 60); py += player.bumpDy * 0.07 * Math.sin(player.bumpT * 60); }
   const pos = worldToScreen(px, py);
   const drowning = state === 'dying' && (deathKind === 'drown' || deathKind === 'wash');
-  const hitDead = state === 'dying' && !drowning;
-  const sink = drowning ? clamp(deathT * 1.4, 0, 1) * 14 : 0;
+  const crocDead = state === 'dying' && deathKind === 'croc';
+  const hitDead = state === 'dying' && !drowning && !crocDead;
+  const sink = drowning ? clamp(deathT * 1.4, 0, 1) * 14 : crocDead ? clamp(deathT * 1.8, 0, 1) * 10 : 0;
+  const deadScale = drowning ? 1 - clamp(deathT, 0, 1) * 0.35 : crocDead ? 1 - clamp(deathT * 2.0, 0, 1) * 0.72 : 1;
 
   // 影子
   ctx.fillStyle = 'rgba(0,0,0,0.22)';
@@ -973,9 +1191,10 @@ function drawChicken() {
 
   ctx.save();
   ctx.translate(pos.x, pos.y - hopH + sink);
-  if (hitDead) ctx.rotate(clamp(deathT * 5, 0, 1.45));
+  if (crocDead) ctx.rotate(clamp(deathT * 7, 0, 2.6)); // 被咬住旋轉縮小（被吃掉）
+  else if (hitDead) ctx.rotate(clamp(deathT * 5, 0, 1.45));
   else ctx.rotate(player.facing);
-  ctx.scale(hopScale * (drowning ? 1 - clamp(deathT, 0, 1) * 0.35 : 1), hopScale * (drowning ? 1 - clamp(deathT, 0, 1) * 0.35 : 1));
+  ctx.scale(hopScale * deadScale, hopScale * deadScale);
   const flap = player.hopping ? Math.sin(player.hopT * Math.PI * 4) * 0.7 : Math.sin(time * 2.4 + player.idleT) * 0.12;
 
   // 尾巴羽毛（背後，+y 為尾部）
@@ -1010,7 +1229,7 @@ function drawChicken() {
   ctx.fillStyle = '#ff9800';
   ctx.beginPath(); ctx.moveTo(-5, -16); ctx.lineTo(5, -16); ctx.lineTo(0, -7); ctx.closePath(); ctx.fill();
   // 眼睛
-  if (hitDead) {
+  if (hitDead || crocDead) {
     ctx.strokeStyle = '#263238'; ctx.lineWidth = 2.2; ctx.lineCap = 'round';
     [[-5.5, -15], [5.5, -15]].forEach(e => {
       ctx.beginPath();
@@ -1065,7 +1284,10 @@ function render() {
         else drawBush(x, cy + 4, lane.row * 31 + col);
       }
     }
-    if (lane.type === 'river') for (const l of lane.logs) drawLog(l, cy, lane.dir);
+    if (lane.type === 'river') {
+      for (const l of lane.logs) drawLog(l, cy, lane.dir);
+      for (const c of lane.crocs) drawCroc(c, lane, cy);
+    }
     if (lane.type === 'road' || lane.type === 'rail') for (const v of lane.vehicles) drawVehicle(v, lane, cy);
     if (lane.type === 'rail') drawRailSignals(lane, cy);
   }
